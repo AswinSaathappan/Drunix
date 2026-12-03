@@ -1,3 +1,6 @@
+from fastapi.staticfiles import StaticFiles
+import json
+from liquitrade.gateway.drunix_bridge import invoke_drunix, TEST_NET
 import asyncio
 import hashlib
 import math
@@ -7,12 +10,12 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 import httpx
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="LiquiTrade Gateway, OCR Bridge & Mock UPI Adapter", version="2.0.0")
+app = FastAPI(title="LiquiTrade Gateway, OCR Bridge & Mock UPI Adapter", version="2.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -33,6 +36,26 @@ AUDIT_LOGS: List[dict] = []
 INVOICE_LOCKS: Dict[str, asyncio.Lock] = {}
 
 
+
+def sync_to_drunix(fn: str, args: list, org: int = 1):
+    res = invoke_drunix(fn, args, org=org)
+    if res.get("live"):
+        log_event("DRUNIX_COMMIT", f"Chaincode {fn} committed on mychannel ({res.get('output', 'status:200')})")
+    else:
+        log_event("DRUNIX_FALLBACK", f"{fn} ran in gateway mirror ({res.get('error') or res.get('reason')})")
+    return res
+
+@app.get("/drunix/status")
+async def drunix_network_status():
+    import subprocess
+    ps = subprocess.run(["docker", "ps", "--format", "{{.Names}} ({{.Status}})"], capture_output=True, text=True)
+    containers = [c for c in ps.stdout.splitlines() if any(k in c for k in ("peer", "orderer", "yugabyte", "keydb", "liquitrade"))]
+    return {
+        "testNetworkPath": str(TEST_NET) if TEST_NET else None,
+        "activeContainerCount": len(containers),
+        "containers": containers,
+    }
+
 def log_event(event_type: str, detail: str):
     AUDIT_LOGS.insert(0, {"ts": time.strftime("%H:%M:%S"), "type": event_type, "detail": detail})
     del AUDIT_LOGS[100:]
@@ -47,7 +70,7 @@ def get_lock(invoice_id: str) -> asyncio.Lock:
 class CloudLLMConfig(BaseModel):
     apiKey: str = ""
     baseUrl: str = "https://api.groq.com/openai/v1"
-    model: str = "llama-3.3-70b-versatile"
+    model: str = "openai/gpt-oss-120b"
     preferCloud: bool = False
 
 
@@ -105,7 +128,7 @@ async def proxy_ocr_upload(
     file: UploadFile = File(...),
     apiKey: str = Form(""),
     baseUrl: str = Form("https://api.groq.com/openai/v1"),
-    model: str = Form("llama-3.3-70b-versatile"),
+    model: str = Form("openai/gpt-oss-120b"),
     preferCloud: bool = Form(False),
 ):
     file_bytes = await file.read()
@@ -184,6 +207,7 @@ async def step1_register_invoice(req: UploadInvoiceReq):
     }
     LEDGER_INVOICES[req.invoiceId] = asset
     REGISTERED_HASHES[inv_hash] = req.invoiceId
+    sync_to_drunix("RegisterInvoice", [req.invoiceId, req.msmeId, req.buyerId, req.sellerGstin, req.buyerGstin, str(req.amountInr), str(req.tenorDays), req.dueDate, req.irn, req.lineItemDescription], org=1)
     log_event("1_REGISTERED", f"{req.invoiceId} (₹{req.amountInr:,.2f}) registered on Drunix")
     return {"step": "1_REGISTERED", "invoice": asset}
 
@@ -196,6 +220,7 @@ async def step2_buyer_accept(invoice_id: str, req: BuyerAcceptReq):
     if asset["status"] != "REGISTERED":
         raise HTTPException(status_code=400, detail=f"Invalid state: {asset['status']}")
     asset["status"] = "ACCEPTED"
+    sync_to_drunix("AcceptInvoice", [invoice_id, req.buyerId], org=2)
     log_event("2_ACCEPTED", f"Buyer {req.buyerId} confirmed {invoice_id} on-chain")
     return {"step": "2_ACCEPTED", "invoice": asset}
 
@@ -278,6 +303,7 @@ async def step3_4_5_ai_gate_and_mint(invoice_id: str, body: Optional[ScreenMintR
             )
         )
 
+    sync_to_drunix("IssueInvoiceToken", [invoice_id, str(discount), json.dumps(att)], org=1)
     log_event(
         "4_5_MINTED",
         f"{invoice_id} minted {total_tokens:,} tokens ({att['riskTier']}) via {ai_data['llmProviderUsed']}",
@@ -318,6 +344,7 @@ async def step6_fractional_purchase(invoice_id: str, req: RetailBidReq):
 
         asset["holdings"][req.investorId] = asset["holdings"].get(req.investorId, 0) + req.tokenCount
         asset["availableTokens"] -= req.tokenCount
+        sync_to_drunix("FractionalPurchase", [invoice_id, req.investorId, str(req.tokenCount), upi_receipt["upiRef"]], org=1)
         log_event("6_PURCHASE", f"{req.investorId} bought {req.tokenCount} tokens of {invoice_id} (₹{debit_amount:,.2f})")
 
         return {
@@ -348,6 +375,7 @@ async def step7_settle_invoice(invoice_id: str):
 
     asset["payoutsInr"] = payouts
     asset["status"] = "SETTLED"
+    sync_to_drunix("SettleInvoice", [invoice_id, f"SETTLE-{invoice_id}"], org=2)
     log_event("7_SETTLED", f"{invoice_id} settled pro-rata across {len(payouts)} holders")
     return {"step": "7_SETTLED", "totalHolders": len(asset["holdings"]), "payoutsInr": payouts, "invoice": asset}
 
@@ -373,209 +401,112 @@ async def export_umi_ubc_bundle(invoice_id: str, buyer_org: str = "org2"):
     settle_id = f"SETTLE-{invoice_id}"
     sub_txn_id = f"TXN-SUB-{buyer_org.upper()}-{invoice_id}"
 
-    # Step 1: TransactionContract.Create (INVOICE offer)
-    step1_tx_create = {
-        "context": {
-            "requestId": f"req-offer-{invoice_id}",
-            "isAsync": True,
-            "isUBCCompliant": True,
-            "networkId": "mychannel",
-            "wrapperContract": "sandboxcontract",
-            "contractName": "TransactionContract",
-            "methodName": "Create",
-            "meta": {},
-        },
-        "payload": {
-            "type": "transaction",
-            "transaction": [
-                {
-                    "id": txn_id,
-                    "type": "INVOICE",
-                    "category": "MSME_RECEIVABLE",
-                    "creationTimestamp": ts_now,
-                    "status": "MAKER_SUBMITTED",
-                    "publisherName": "org1",
-                    "data": {
-                        "tokenizedAsset": [
-                            {
-                                "id": asset_umi_id,
-                                "value": str(int(asset["amountInr"])),
-                                "unit": "INR",
-                                "type": "INVOICE",
-                                "issuerAddress": "org1",
-                                "ownerAddress": "org1",
-                                "custodianAddress": "org1",
-                                "serialNumber": asset["irn"],
-                                "status": "ACTIVE",
-                                "meta": {
-                                    "name": f"MSME Receivable {invoice_id} ({asset['riskTier'] or 'PENDING'})",
-                                    "interest": str(asset["annualDiscountPct"]),
-                                    "expiryDate": f"{asset['dueDate']}T00:00:00.000",
-                                    "fromCustodianAddress": "org1",
-                                },
-                            }
-                        ],
-                        "keyValue": [
-                            {"name": "askPrice", "value": str(asset["tokenOfferPriceInr"] or asset["amountInr"])},
-                            {"name": "askPriceUnit", "value": "INR"},
-                            {"name": "paymentMode", "value": "UPI_WCBDC"},
-                            {"name": "sellerVpa", "value": "org1@wcbdc.in"},
-                            {"name": "riskTier", "value": str(asset["riskTier"])},
-                            {"name": "totalTokens", "value": str(asset["totalTokens"])},
-                            {"name": "availableTokens", "value": str(asset["availableTokens"])},
-                        ],
-                        "meta": {
-                            "fromWalletAddress": "org1@wcbdc.in",
-                            "orgId": "org1",
-                            "payoutAmount": str(int(asset["amountInr"])),
-                            "details": [
-                                {"name": "assetId", "value": asset_umi_id},
-                                {"name": "irn", "value": asset["irn"]},
-                                {"name": "invoiceHash", "value": asset["invoiceHash"]},
-                                {"name": "sellerGstin", "value": asset["sellerGstin"]},
-                                {"name": "buyerGstin", "value": asset["buyerGstin"]},
-                            ],
-                        },
-                    },
-                }
-            ],
-            "keyValue": [],
-            "meta": {},
-        },
-    }
-
-    # Step 2: TokenizedAssetContract.Create
-    step2_asset_create = {
-        "context": {
-            "requestId": f"req-issue-{invoice_id}",
-            "isAsync": True,
-            "isUBCCompliant": True,
-            "networkId": "mychannel",
-            "wrapperContract": "sandboxcontract",
-            "contractName": "TokenizedAssetContract",
-            "methodName": "Create",
-            "meta": {},
-        },
-        "payload": {
-            "type": "tokenized_asset",
-            "tokenizedAsset": [
-                {
-                    "version": "v1",
-                    "id": asset_umi_id,
-                    "value": str(int(asset["amountInr"])),
-                    "unit": "INR",
-                    "issuerAddress": "org1",
-                    "custodianAddress": "org1",
-                    "ownerAddress": "org1",
-                    "type": "INVOICE",
-                    "serialNumber": asset["irn"],
-                    "status": "ACTIVE",
-                    "meta": {
-                        "name": f"Fractional MSME Invoice {invoice_id}",
-                        "interest": str(asset["annualDiscountPct"]),
-                        "interestType": "DISCOUNTED",
-                        "interestUnit": "PERCENT_PER_ANNUM",
-                        "tenureUnit": "DAYS",
-                        "tenure": str(asset["tenorDays"]),
-                        "expiryDate": f"{asset['dueDate']}T00:00:00.000",
-                        "fromCustodianAddress": "org1",
-                        "walletAddress": "org1@wcbdc.in",
-                        "orgId": "org1",
-                        "details": [
-                            {"name": "faceValue", "value": str(int(asset["amountInr"]))},
-                            {"name": "totalFractionalTokens", "value": str(asset["totalTokens"])},
-                            {"name": "tokenFaceValueInr", "value": "100"},
-                            {"name": "tokenOfferPriceInr", "value": str(asset["tokenOfferPriceInr"])},
-                            {"name": "aiRiskTier", "value": str(asset["riskTier"])},
-                            {"name": "velocityDeltaPct", "value": str(asset["velocityDeltaPct"])},
-                        ],
-                    },
-                }
-            ],
-            "keyValue": [],
-            "meta": {},
-        },
-    }
-
-    # Step 4: InterLedgerContract.Create (STT3 Atomic DvP: SI13 Payment + SILT Token Transfer)
-    step4_interledger_dvp = {
-        "context": {
-            "action": "STT3",
-            "contractName": "InterLedgerContract",
-            "isAsync": True,
-            "isUBCCompliant": True,
-            "meta": {"contentType": "application/json", "useCaseId": f"dvp-invoice-{invoice_id}"},
-            "methodName": "Create",
-            "networkId": "mychannel",
-            "requestId": sub_txn_id,
-            "subtype": "INVOICE",
-            "version": "v1",
-            "wrapperContract": "sandboxcontract",
-        },
-        "source": [{"id": "org1", "type": "FSP", "meta": {}}],
-        "destination": [{"id": buyer_org, "type": "FSP", "meta": {}}],
-        "payload": {
-            "type": "inter_ledger",
-            "interLedger": {
-                "context": {"meta": {}},
-                "settlement": {
-                    "creationTimestamp": ts_now,
-                    "id": settle_id,
-                    "idempotencyKey": f"{settle_id}-idem",
-                    "settlementType": "STT3",
-                    "instructions": [
-                        {
-                            "id": f"PAY-{invoice_id}",
-                            "instructionType": "SI13",
-                            "sender": f"{buyer_org}@wcbdc.in",
-                            "senderCustodian": f"{buyer_org}@wcbdc.in",
-                            "receiver": "org1@wcbdc.in",
-                            "receiverCustodian": "org1@wcbdc.in",
-                            "tokenizedAsset": [],
-                            "meta": {
-                                "fromCustodianAddress": buyer_org,
-                                "toCustodianAddress": "org1",
-                                "paymentAmount": str(int(asset["amountInr"])),
-                                "paymentRefId": sub_txn_id,
-                                "signalDetails": "DvP",
-                                "payload": "true",
-                            },
-                        },
-                        {
-                            "id": sub_txn_id,
-                            "instructionType": "SILT",
-                            "sender": "org1@wcbdc.in",
-                            "senderCustodian": "org1@wcbdc.in",
-                            "receiver": f"{buyer_org}@wcbdc.in",
-                            "receiverCustodian": f"{buyer_org}@wcbdc.in",
+    return {
+        "isUBCCompliant": True,
+        "invoiceId": invoice_id,
+        "step1_TransactionContract_Create": {
+            "context": {
+                "requestId": f"req-offer-{invoice_id}",
+                "isAsync": True,
+                "isUBCCompliant": True,
+                "networkId": "mychannel",
+                "wrapperContract": "sandboxcontract",
+                "contractName": "TransactionContract",
+                "methodName": "Create",
+                "meta": {},
+            },
+            "payload": {
+                "type": "transaction",
+                "transaction": [
+                    {
+                        "id": txn_id,
+                        "type": "INVOICE",
+                        "category": "MSME_RECEIVABLE",
+                        "creationTimestamp": ts_now,
+                        "status": "MAKER_SUBMITTED",
+                        "publisherName": "org1",
+                        "data": {
                             "tokenizedAsset": [
                                 {
                                     "id": asset_umi_id,
+                                    "value": str(int(asset["amountInr"])),
+                                    "unit": "INR",
                                     "type": "INVOICE",
-                                    "version": "v1",
+                                    "issuerAddress": "org1",
+                                    "ownerAddress": "org1",
+                                    "custodianAddress": "org1",
+                                    "serialNumber": asset["irn"],
+                                    "status": "ACTIVE",
                                     "meta": {
+                                        "name": f"MSME Receivable {invoice_id} ({asset['riskTier'] or 'PENDING'})",
+                                        "interest": str(asset["annualDiscountPct"]),
+                                        "expiryDate": f"{asset['dueDate']}T00:00:00.000",
                                         "fromCustodianAddress": "org1",
-                                        "toCustodianAddress": buyer_org,
-                                        "toWalletAddress": buyer_org,
                                     },
                                 }
                             ],
-                            "meta": {
-                                "fromCustodianAddress": "org1",
-                                "toCustodianAddress": buyer_org,
-                                "toVpa": buyer_org,
-                            },
+                            "keyValue": [
+                                {"name": "askPrice", "value": str(asset["tokenOfferPriceInr"] or asset["amountInr"])},
+                                {"name": "askPriceUnit", "value": "INR"},
+                                {"name": "paymentMode", "value": "UPI_WCBDC"},
+                                {"name": "sellerVpa", "value": "org1@wcbdc.in"},
+                                {"name": "riskTier", "value": str(asset["riskTier"])},
+                                {"name": "totalTokens", "value": str(asset["totalTokens"])},
+                                {"name": "availableTokens", "value": str(asset["availableTokens"])},
+                            ],
                         },
-                    ],
+                    }
+                ],
+            },
+        },
+        "step4_InterLedgerContract_DvP": {
+            "context": {
+                "action": "STT3",
+                "contractName": "InterLedgerContract",
+                "isAsync": True,
+                "isUBCCompliant": True,
+                "methodName": "Create",
+                "networkId": "mychannel",
+                "requestId": sub_txn_id,
+                "subtype": "INVOICE",
+                "version": "v1",
+                "wrapperContract": "sandboxcontract",
+            },
+            "source": [{"id": "org1", "type": "FSP", "meta": {}}],
+            "destination": [{"id": buyer_org, "type": "FSP", "meta": {}}],
+            "payload": {
+                "type": "inter_ledger",
+                "interLedger": {
+                    "settlement": {
+                        "creationTimestamp": ts_now,
+                        "id": settle_id,
+                        "idempotencyKey": f"{settle_id}-idem",
+                        "settlementType": "STT3",
+                        "instructions": [
+                            {
+                                "id": f"PAY-{invoice_id}",
+                                "instructionType": "SI13",
+                                "sender": f"{buyer_org}@wcbdc.in",
+                                "receiver": "org1@wcbdc.in",
+                                "meta": {
+                                    "paymentAmount": str(int(asset["amountInr"])),
+                                    "paymentRefId": sub_txn_id,
+                                    "signalDetails": "DvP",
+                                },
+                            },
+                            {
+                                "id": sub_txn_id,
+                                "instructionType": "SILT",
+                                "sender": "org1@wcbdc.in",
+                                "receiver": f"{buyer_org}@wcbdc.in",
+                                "tokenizedAsset": [{"id": asset_umi_id, "type": "INVOICE", "version": "v1"}],
+                            },
+                        ],
+                    }
                 },
             },
         },
     }
 
-    return {
-        "isUBCCompliant": True,
-        "invoiceId": invoice_id,
-        "step1_TransactionContract_Create": step1_tx_create,
-        "step2_TokenizedAssetContract_Create": step2_asset_create,
-        "step4_InterLedgerContract_DvP": step4_interledger_dvp,
-    }
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
+app.mount("/", StaticFiles(directory=str(_STATIC_DIR), html=True), name="static")

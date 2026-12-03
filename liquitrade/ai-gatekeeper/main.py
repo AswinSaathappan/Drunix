@@ -80,7 +80,7 @@ TRADE_GRAPH = nx.DiGraph()
 class CloudLLMConfig(BaseModel):
     apiKey: str = ""
     baseUrl: str = "https://api.groq.com/openai/v1"
-    model: str = "llama-3.3-70b-versatile"
+    model: str = "openai/gpt-oss-120b"
     preferCloud: bool = False
 
 
@@ -170,16 +170,20 @@ def _try_cloud_llm(prompt: str, cfg: CloudLLMConfig) -> tuple[dict, str]:
         json={
             "model": cfg.model.strip(),
             "messages": [
-                {"role": "system", "content": "Respond strictly with valid JSON."},
+                {"role": "system", "content": "Respond strictly with raw valid JSON only. No markdown fences."},
                 {"role": "user", "content": prompt},
             ],
-            "response_format": {"type": "json_object"},
             "temperature": 0.1,
         },
-        timeout=15.0,
+        timeout=20.0,
     )
-    cloud_resp.raise_for_status()
-    content = cloud_resp.json()["choices"][0]["message"]["content"]
+    if cloud_resp.status_code >= 400:
+        print(f"[CLOUD LLM ERROR {cloud_resp.status_code}]: {cloud_resp.text}", flush=True)
+        cloud_resp.raise_for_status()
+    content = cloud_resp.json()["choices"][0]["message"]["content"].strip()
+    if content.startswith("```"):
+        lines = [line for line in content.splitlines() if not line.strip().startswith("```")]
+        content = "\n".join(lines).strip()
     return json.loads(content), f"cloud-api ({cfg.model})"
 
 
@@ -238,7 +242,7 @@ async def ocr_extract_document(
     file: UploadFile = File(...),
     apiKey: str = Form(""),
     baseUrl: str = Form("https://api.groq.com/openai/v1"),
-    model: str = Form("llama-3.3-70b-versatile"),
+    model: str = Form("openai/gpt-oss-120b"),
     preferCloud: bool = Form(False),
 ):
     """Extracts raw text via PDF parser or Tesseract OCR, then structures e-invoice fields via Qwen3 / Cloud LLM."""

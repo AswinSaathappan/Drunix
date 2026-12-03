@@ -64,7 +64,7 @@ General:
         # SendBufferSize is the maximum number of messages in the egress buffer.
         # Consensus messages are dropped if the buffer is full, and transaction
         # messages are waiting for space to be freed.
-        SendBufferSize: 10
+        SendBufferSize: 100
 
         # ClientCertificate governs the file location of the client TLS certificate
         # used to establish mutual TLS connections with other ordering service nodes.
@@ -108,14 +108,14 @@ General:
     # LocalMSPDir is where to find the private crypto material needed by the
     # orderer. It is set relative here as a default for dev environments but
     # should be changed to the real location in production.
-    LocalMSPDir: /var/hyperledger/orderer/msp
+    LocalMSPDir: msp
 
     # LocalMSPID is the identity to register the local MSP material with the MSP
     # manager. IMPORTANT: The local MSP ID of an orderer needs to match the MSP
     # ID of one of the organizations defined in the orderer system channel's
     # /Channel/Orderer configuration. The sample organization defined in the
     # sample configuration provided has an MSP ID of "SampleOrg".
-    LocalMSPID: OrdererMSP
+    LocalMSPID: SampleOrg
 
     # Enable an HTTP service for Go "pprof" profiling as documented at:
     # https://golang.org/pkg/net/http/pprof
@@ -162,7 +162,8 @@ General:
     # client messages
     Authentication:
         # the acceptable difference between the current server time and the
-        # client's time as specified in a client request message
+        # client's time as specified in a client request message.
+        # TimeWindow is checked on requests to the delivery service only.
         TimeWindow: 15m
 
 
@@ -176,10 +177,7 @@ General:
 FileLedger:
 
     # Location: The directory to store the blocks in.
-    Location: /tmp/vajra_network/data_store/orderer
-    # KVStore: /tmp/vajra_network/data_store/orderer/kvstore
-    # KVStoreCacheSize: 2147483648
-    # OrgBlockCacheSize: 1073741824
+    Location: /var/hyperledger/production/orderer
 
 ################################################################################
 #
