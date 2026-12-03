@@ -358,3 +358,224 @@ async def get_invoice(invoice_id: str):
     if not asset:
         raise HTTPException(status_code=404, detail="Invoice not found")
     return asset
+
+
+@app.get("/umi/export/{invoice_id}")
+async def export_umi_ubc_bundle(invoice_id: str, buyer_org: str = "org2"):
+    """Exports any LiquiTrade invoice into UMI / UBC (isUBCCompliant: true) sandboxcontract payloads."""
+    asset = LEDGER_INVOICES.get(invoice_id)
+    if not asset:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+
+    ts_now = time.strftime("%Y-%m-%dT%H:%M:%S.000")
+    txn_id = f"TXN-OFFER-{invoice_id}"
+    asset_umi_id = f"INV-TOKEN-{invoice_id}"
+    settle_id = f"SETTLE-{invoice_id}"
+    sub_txn_id = f"TXN-SUB-{buyer_org.upper()}-{invoice_id}"
+
+    # Step 1: TransactionContract.Create (INVOICE offer)
+    step1_tx_create = {
+        "context": {
+            "requestId": f"req-offer-{invoice_id}",
+            "isAsync": True,
+            "isUBCCompliant": True,
+            "networkId": "mychannel",
+            "wrapperContract": "sandboxcontract",
+            "contractName": "TransactionContract",
+            "methodName": "Create",
+            "meta": {},
+        },
+        "payload": {
+            "type": "transaction",
+            "transaction": [
+                {
+                    "id": txn_id,
+                    "type": "INVOICE",
+                    "category": "MSME_RECEIVABLE",
+                    "creationTimestamp": ts_now,
+                    "status": "MAKER_SUBMITTED",
+                    "publisherName": "org1",
+                    "data": {
+                        "tokenizedAsset": [
+                            {
+                                "id": asset_umi_id,
+                                "value": str(int(asset["amountInr"])),
+                                "unit": "INR",
+                                "type": "INVOICE",
+                                "issuerAddress": "org1",
+                                "ownerAddress": "org1",
+                                "custodianAddress": "org1",
+                                "serialNumber": asset["irn"],
+                                "status": "ACTIVE",
+                                "meta": {
+                                    "name": f"MSME Receivable {invoice_id} ({asset['riskTier'] or 'PENDING'})",
+                                    "interest": str(asset["annualDiscountPct"]),
+                                    "expiryDate": f"{asset['dueDate']}T00:00:00.000",
+                                    "fromCustodianAddress": "org1",
+                                },
+                            }
+                        ],
+                        "keyValue": [
+                            {"name": "askPrice", "value": str(asset["tokenOfferPriceInr"] or asset["amountInr"])},
+                            {"name": "askPriceUnit", "value": "INR"},
+                            {"name": "paymentMode", "value": "UPI_WCBDC"},
+                            {"name": "sellerVpa", "value": "org1@wcbdc.in"},
+                            {"name": "riskTier", "value": str(asset["riskTier"])},
+                            {"name": "totalTokens", "value": str(asset["totalTokens"])},
+                            {"name": "availableTokens", "value": str(asset["availableTokens"])},
+                        ],
+                        "meta": {
+                            "fromWalletAddress": "org1@wcbdc.in",
+                            "orgId": "org1",
+                            "payoutAmount": str(int(asset["amountInr"])),
+                            "details": [
+                                {"name": "assetId", "value": asset_umi_id},
+                                {"name": "irn", "value": asset["irn"]},
+                                {"name": "invoiceHash", "value": asset["invoiceHash"]},
+                                {"name": "sellerGstin", "value": asset["sellerGstin"]},
+                                {"name": "buyerGstin", "value": asset["buyerGstin"]},
+                            ],
+                        },
+                    },
+                }
+            ],
+            "keyValue": [],
+            "meta": {},
+        },
+    }
+
+    # Step 2: TokenizedAssetContract.Create
+    step2_asset_create = {
+        "context": {
+            "requestId": f"req-issue-{invoice_id}",
+            "isAsync": True,
+            "isUBCCompliant": True,
+            "networkId": "mychannel",
+            "wrapperContract": "sandboxcontract",
+            "contractName": "TokenizedAssetContract",
+            "methodName": "Create",
+            "meta": {},
+        },
+        "payload": {
+            "type": "tokenized_asset",
+            "tokenizedAsset": [
+                {
+                    "version": "v1",
+                    "id": asset_umi_id,
+                    "value": str(int(asset["amountInr"])),
+                    "unit": "INR",
+                    "issuerAddress": "org1",
+                    "custodianAddress": "org1",
+                    "ownerAddress": "org1",
+                    "type": "INVOICE",
+                    "serialNumber": asset["irn"],
+                    "status": "ACTIVE",
+                    "meta": {
+                        "name": f"Fractional MSME Invoice {invoice_id}",
+                        "interest": str(asset["annualDiscountPct"]),
+                        "interestType": "DISCOUNTED",
+                        "interestUnit": "PERCENT_PER_ANNUM",
+                        "tenureUnit": "DAYS",
+                        "tenure": str(asset["tenorDays"]),
+                        "expiryDate": f"{asset['dueDate']}T00:00:00.000",
+                        "fromCustodianAddress": "org1",
+                        "walletAddress": "org1@wcbdc.in",
+                        "orgId": "org1",
+                        "details": [
+                            {"name": "faceValue", "value": str(int(asset["amountInr"]))},
+                            {"name": "totalFractionalTokens", "value": str(asset["totalTokens"])},
+                            {"name": "tokenFaceValueInr", "value": "100"},
+                            {"name": "tokenOfferPriceInr", "value": str(asset["tokenOfferPriceInr"])},
+                            {"name": "aiRiskTier", "value": str(asset["riskTier"])},
+                            {"name": "velocityDeltaPct", "value": str(asset["velocityDeltaPct"])},
+                        ],
+                    },
+                }
+            ],
+            "keyValue": [],
+            "meta": {},
+        },
+    }
+
+    # Step 4: InterLedgerContract.Create (STT3 Atomic DvP: SI13 Payment + SILT Token Transfer)
+    step4_interledger_dvp = {
+        "context": {
+            "action": "STT3",
+            "contractName": "InterLedgerContract",
+            "isAsync": True,
+            "isUBCCompliant": True,
+            "meta": {"contentType": "application/json", "useCaseId": f"dvp-invoice-{invoice_id}"},
+            "methodName": "Create",
+            "networkId": "mychannel",
+            "requestId": sub_txn_id,
+            "subtype": "INVOICE",
+            "version": "v1",
+            "wrapperContract": "sandboxcontract",
+        },
+        "source": [{"id": "org1", "type": "FSP", "meta": {}}],
+        "destination": [{"id": buyer_org, "type": "FSP", "meta": {}}],
+        "payload": {
+            "type": "inter_ledger",
+            "interLedger": {
+                "context": {"meta": {}},
+                "settlement": {
+                    "creationTimestamp": ts_now,
+                    "id": settle_id,
+                    "idempotencyKey": f"{settle_id}-idem",
+                    "settlementType": "STT3",
+                    "instructions": [
+                        {
+                            "id": f"PAY-{invoice_id}",
+                            "instructionType": "SI13",
+                            "sender": f"{buyer_org}@wcbdc.in",
+                            "senderCustodian": f"{buyer_org}@wcbdc.in",
+                            "receiver": "org1@wcbdc.in",
+                            "receiverCustodian": "org1@wcbdc.in",
+                            "tokenizedAsset": [],
+                            "meta": {
+                                "fromCustodianAddress": buyer_org,
+                                "toCustodianAddress": "org1",
+                                "paymentAmount": str(int(asset["amountInr"])),
+                                "paymentRefId": sub_txn_id,
+                                "signalDetails": "DvP",
+                                "payload": "true",
+                            },
+                        },
+                        {
+                            "id": sub_txn_id,
+                            "instructionType": "SILT",
+                            "sender": "org1@wcbdc.in",
+                            "senderCustodian": "org1@wcbdc.in",
+                            "receiver": f"{buyer_org}@wcbdc.in",
+                            "receiverCustodian": f"{buyer_org}@wcbdc.in",
+                            "tokenizedAsset": [
+                                {
+                                    "id": asset_umi_id,
+                                    "type": "INVOICE",
+                                    "version": "v1",
+                                    "meta": {
+                                        "fromCustodianAddress": "org1",
+                                        "toCustodianAddress": buyer_org,
+                                        "toWalletAddress": buyer_org,
+                                    },
+                                }
+                            ],
+                            "meta": {
+                                "fromCustodianAddress": "org1",
+                                "toCustodianAddress": buyer_org,
+                                "toVpa": buyer_org,
+                            },
+                        },
+                    ],
+                },
+            },
+        },
+    }
+
+    return {
+        "isUBCCompliant": True,
+        "invoiceId": invoice_id,
+        "step1_TransactionContract_Create": step1_tx_create,
+        "step2_TokenizedAssetContract_Create": step2_asset_create,
+        "step4_InterLedgerContract_DvP": step4_interledger_dvp,
+    }
